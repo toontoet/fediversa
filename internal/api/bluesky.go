@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
@@ -94,7 +95,8 @@ func (m *signingMethodES256K) Sign(signingString string, key interface{}) ([]byt
 // BlueskyClient wraps the indigo XRPC client and provides methods
 // specific to FediVersa's needs for Bluesky interaction.
 type BlueskyClient struct {
-	client *xrpc.Client
+	client     *xrpc.Client
+	defaultPDS string
 	// We'll store the session details (DID, handle, tokens) in the Account model in the database.
 }
 
@@ -115,6 +117,9 @@ func NewBlueskyClient(cfg *config.Config) (*BlueskyClient, error) {
 		Host: pdsURL,
 		// Client: &http.Client{Transport: &loggingTransport{}}, // Revert to default client
 		Client: getHttpClient(), // Use default http client for now
+		// app.bsky.* calls are proxied by the PDS to an AppView. Not every PDS has a
+		// default AppView configured, so name the Bluesky AppView explicitly.
+		Headers: map[string]string{"atproto-proxy": "did:web:api.bsky.app#bsky_appview"},
 	}
 
 	// We don't authenticate here. Authentication will create a session.
@@ -124,14 +129,87 @@ func NewBlueskyClient(cfg *config.Config) (*BlueskyClient, error) {
 	// TODO: Add a check to see if the PDS is reachable?
 
 	return &BlueskyClient{
-		client: client,
+		client:     client,
+		defaultPDS: pdsURL,
 	}, nil
+}
+
+// usePDSFor points the client at the PDS that hosts the given handle or DID,
+// as listed in the account's DID document. This keeps things working after an
+// account migrates to another PDS. Falls back to the configured PDS URL.
+func (bsc *BlueskyClient) usePDSFor(ctx context.Context, identifier string) {
+	host := bsc.defaultPDS
+	if !strings.Contains(identifier, "@") { // emails cannot be resolved
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if pds, err := resolvePDS(ctx, identifier); err == nil {
+			host = pds
+		} else {
+			logging.Warn("Could not resolve PDS for %s, using configured PDS %s: %v", identifier, host, err)
+		}
+	}
+	if bsc.client.Host != host {
+		logging.Info("Using Bluesky PDS %s for %s", host, identifier)
+		bsc.client.Host = host
+	}
+}
+
+// resolvePDS looks up the PDS endpoint for a handle or DID via its DID document.
+func resolvePDS(ctx context.Context, identifier string) (string, error) {
+	did := strings.TrimPrefix(identifier, "at://")
+	if !strings.HasPrefix(did, "did:") {
+		// Resolve handle -> DID via the public Bluesky API (works for any PDS).
+		pub := &xrpc.Client{Host: "https://public.api.bsky.app", Client: getHttpClient()}
+		out, err := comatproto.IdentityResolveHandle(ctx, pub, strings.TrimPrefix(did, "@"))
+		if err != nil {
+			return "", fmt.Errorf("resolve handle: %w", err)
+		}
+		did = out.Did
+	}
+
+	var docURL string
+	switch {
+	case strings.HasPrefix(did, "did:plc:"):
+		docURL = "https://plc.directory/" + did
+	case strings.HasPrefix(did, "did:web:"):
+		docURL = "https://" + strings.TrimPrefix(did, "did:web:") + "/.well-known/did.json"
+	default:
+		return "", fmt.Errorf("unsupported DID method: %s", did)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, docURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := getHttpClient().Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("fetch DID document %s: status %d", docURL, resp.StatusCode)
+	}
+	var doc struct {
+		Service []struct {
+			ID              string `json:"id"`
+			ServiceEndpoint string `json:"serviceEndpoint"`
+		} `json:"service"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return "", fmt.Errorf("decode DID document: %w", err)
+	}
+	for _, svc := range doc.Service {
+		if (svc.ID == "#atproto_pds" || svc.ID == did+"#atproto_pds") && svc.ServiceEndpoint != "" {
+			return strings.TrimRight(svc.ServiceEndpoint, "/"), nil
+		}
+	}
+	return "", fmt.Errorf("no #atproto_pds service in DID document for %s", did)
 }
 
 // Authenticate creates a session with the Bluesky PDS using identifier and app password.
 // It returns the authenticated account details, which should be saved.
 func (bsc *BlueskyClient) Authenticate(ctx context.Context, identifier, appPassword string) (*models.Account, error) {
 	logging.Info("Authenticating Bluesky client for user: %s", identifier)
+	bsc.usePDSFor(ctx, identifier)
 	sess, err := comatproto.ServerCreateSession(ctx, bsc.client, &comatproto.ServerCreateSession_Input{
 		Identifier: identifier,
 		Password:   appPassword,
@@ -193,6 +271,7 @@ func (bsc *BlueskyClient) SetSession(account *models.Account) error {
 	if !account.AccessToken.Valid || !account.RefreshToken.Valid || account.UserID == "" || account.Username == "" {
 		return fmt.Errorf("incomplete account details for Bluesky session")
 	}
+	bsc.usePDSFor(context.Background(), account.UserID)
 
 	bsc.client.Auth = &xrpc.AuthInfo{
 		AccessJwt:  account.AccessToken.String,
@@ -554,8 +633,8 @@ func (bsc *BlueskyClient) RefreshSessionIfNeeded(ctx context.Context, acc *model
 
 	// Check if refresh token itself is expired
 	if acc.RefreshExpiresAt.Valid && time.Now().After(acc.RefreshExpiresAt.Time) {
-		logging.Error("Bluesky refresh token for %s has expired (expired at %v). Manual re-login required.", acc.Username, acc.RefreshExpiresAt.Time)
-		return acc, false, fmt.Errorf("refresh token expired for %s", acc.Username)
+		logging.Error("Bluesky refresh token for %s has expired (expired at %v).", acc.Username, acc.RefreshExpiresAt.Time)
+		return bsc.reauthenticate(ctx, acc, fmt.Errorf("refresh token expired for %s", acc.Username))
 	}
 
 	// 2. Check if we need to refresh based on access token expiry time
@@ -613,12 +692,12 @@ func (bsc *BlueskyClient) RefreshSessionIfNeeded(ctx context.Context, acc *model
 		// No need to restore originalAuth as we didn't change it here
 		// Check if the error is specifically about an invalid refresh token
 		if strings.Contains(err.Error(), "invalid refresh token") || strings.Contains(err.Error(), "ExpiredToken") || strings.Contains(err.Error(), "BadRefreshToken") || strings.Contains(err.Error(), "Invalid token type") {
-			logging.Error("Bluesky refresh token for %s is invalid or expired. Manual re-login required. Error: %v", acc.Username, err)
-			return acc, false, fmt.Errorf("invalid or expired refresh token for %s: %w", acc.Username, err)
+			logging.Error("Bluesky refresh token for %s is invalid or expired. Error: %v", acc.Username, err)
+			return bsc.reauthenticate(ctx, acc, fmt.Errorf("invalid or expired refresh token for %s: %w", acc.Username, err))
 		} else {
-			// Other refresh error
+			// Other refresh error (e.g. tokens issued by a previous PDS)
 			logging.Error("Failed to refresh Bluesky session for %s: %v", acc.Username, err)
-			return acc, false, fmt.Errorf("failed to refresh session for %s: %w", acc.Username, err)
+			return bsc.reauthenticate(ctx, acc, fmt.Errorf("failed to refresh session for %s: %w", acc.Username, err))
 		}
 	}
 
@@ -671,6 +750,33 @@ func (bsc *BlueskyClient) RefreshSessionIfNeeded(ctx context.Context, acc *model
 	}
 
 	logging.Info("Successfully refreshed Bluesky session for %s", acc.Username)
+	return acc, true, nil
+}
+
+// reauthenticate creates a fresh session with the stored app password when a
+// refresh is impossible (expired token, or tokens from a PDS the account left).
+// The account is updated in place; on failure the original error is returned.
+func (bsc *BlueskyClient) reauthenticate(ctx context.Context, acc *models.Account, refreshErr error) (*models.Account, bool, error) {
+	if !acc.AppPassword.Valid || acc.AppPassword.String == "" {
+		logging.Error("No app password stored for %s. Manual re-login required.", acc.Username)
+		return acc, false, refreshErr
+	}
+	logging.Info("Re-authenticating Bluesky account %s with stored app password...", acc.Username)
+	identifier := acc.UserID // DID survives handle changes and PDS migrations
+	if identifier == "" {
+		identifier = acc.Username
+	}
+	newAcc, err := bsc.Authenticate(ctx, identifier, acc.AppPassword.String)
+	if err != nil {
+		logging.Error("Re-authentication failed for %s: %v. Manual re-login required.", acc.Username, err)
+		return acc, false, refreshErr
+	}
+	acc.UserID = newAcc.UserID
+	acc.Username = newAcc.Username
+	acc.AccessToken = newAcc.AccessToken
+	acc.RefreshToken = newAcc.RefreshToken
+	acc.ExpiresAt = newAcc.ExpiresAt
+	acc.RefreshExpiresAt = newAcc.RefreshExpiresAt
 	return acc, true, nil
 }
 
