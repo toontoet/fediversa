@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -154,17 +156,57 @@ func (bsc *BlueskyClient) usePDSFor(ctx context.Context, identifier string) {
 	}
 }
 
+// resolveHandle resolves a handle to a DID the way the atproto spec describes:
+// DNS TXT record at _atproto.<handle>, then https://<handle>/.well-known/atproto-did.
+// The public Bluesky AppView is only a last resort, because its cache can be stale
+// (e.g. right after a handle change or PDS migration) and it then answers 400.
+func resolveHandle(ctx context.Context, handle string) (string, error) {
+	handle = strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(handle, "@"), "."))
+	var errs []string
+
+	if txts, err := net.DefaultResolver.LookupTXT(ctx, "_atproto."+handle); err == nil {
+		for _, txt := range txts {
+			if did, ok := strings.CutPrefix(strings.TrimSpace(txt), "did="); ok && strings.HasPrefix(did, "did:") {
+				return did, nil
+			}
+		}
+		errs = append(errs, "dns: no did= TXT record")
+	} else {
+		errs = append(errs, "dns: "+err.Error())
+	}
+
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+handle+"/.well-known/atproto-did", nil); err == nil {
+		if resp, err := getHttpClient().Do(req); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			did := strings.TrimSpace(string(body))
+			if resp.StatusCode == http.StatusOK && strings.HasPrefix(did, "did:") && !strings.ContainsAny(did, " \n<") {
+				return did, nil
+			}
+			errs = append(errs, fmt.Sprintf("well-known: status %d", resp.StatusCode))
+		} else {
+			errs = append(errs, "well-known: "+err.Error())
+		}
+	}
+
+	pub := &xrpc.Client{Host: "https://public.api.bsky.app", Client: getHttpClient()}
+	if out, err := comatproto.IdentityResolveHandle(ctx, pub, handle); err == nil {
+		return out.Did, nil
+	} else {
+		errs = append(errs, "appview: "+err.Error())
+	}
+	return "", fmt.Errorf("resolve handle %s: %s", handle, strings.Join(errs, "; "))
+}
+
 // resolvePDS looks up the PDS endpoint for a handle or DID via its DID document.
 func resolvePDS(ctx context.Context, identifier string) (string, error) {
-	did := strings.TrimPrefix(identifier, "at://")
+	did := strings.TrimSpace(strings.TrimPrefix(identifier, "at://"))
 	if !strings.HasPrefix(did, "did:") {
-		// Resolve handle -> DID via the public Bluesky API (works for any PDS).
-		pub := &xrpc.Client{Host: "https://public.api.bsky.app", Client: getHttpClient()}
-		out, err := comatproto.IdentityResolveHandle(ctx, pub, strings.TrimPrefix(did, "@"))
+		resolved, err := resolveHandle(ctx, did)
 		if err != nil {
-			return "", fmt.Errorf("resolve handle: %w", err)
+			return "", err
 		}
-		did = out.Did
+		did = resolved
 	}
 
 	var docURL string
